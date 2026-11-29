@@ -8,6 +8,7 @@ const CONFIG = {
   SITE_API_SECRET: process.env.SITE_API_SECRET,
   REQUEST_TIMEOUT_MS: 15000,
   TROY_OUNCE_TO_GRAMS: 31.1034768,
+  DEFAULT_USD_TO_EGP: 50.0,
   PREFERRED_MODELS: [
     'llama-3.3-70b-versatile',
     'llama-3.1-8b-instant',
@@ -55,6 +56,25 @@ async function fetchWithRetry(url, options = {}, retries = 2, timeoutMs = CONFIG
   }
 }
 
+async function fetchUsdToEgpRate() {
+  try {
+    const res = await fetchWithRetry('https://open.er-api.com/v6/latest/USD', {
+      headers: { 'Accept': 'application/json' }
+    }, 1);
+    if (res?.ok) {
+      const data = await res.json();
+      const rate = Number(data?.rates?.EGP);
+      if (Number.isFinite(rate) && rate > 10) {
+        return { rate, source: 'Open Exchange Rates', live: true };
+      }
+    }
+  } catch (err) {
+    console.warn(`تعذر جلب سعر صرف الدولار/الجنيه (${err.message})`);
+  }
+
+  return { rate: CONFIG.DEFAULT_USD_TO_EGP, source: 'سعر استرشادي افتراضي', live: false };
+}
+
 function getMarketSessionContext(now = new Date()) {
   const day = now.getUTCDay();
   const hour = now.getUTCHours();
@@ -78,14 +98,23 @@ function formatDateLabel(rawDate) {
   }).toUpperCase();
 }
 
-function calculateGoldMetrics(ounceUsd, changeUsd, changePercent, rawDate, sourceName, sourceUrl = '') {
+function formatEgp(amount) {
+  return `${Number(amount).toFixed(2)} ج.م`;
+}
+
+function calculateGoldMetrics(ounceUsd, changeUsd, changePercent, rawDate, sourceName, sourceUrl = '', usdToEgpRate = CONFIG.DEFAULT_USD_TO_EGP, fxLive = false) {
   const ounce = Number(ounceUsd);
   const chg = Number(changeUsd || 0);
   const pct = Number(changePercent || 0);
+  const fx = Number(usdToEgpRate || CONFIG.DEFAULT_USD_TO_EGP);
 
-  const gram24 = ounce / CONFIG.TROY_OUNCE_TO_GRAMS;
-  const gram21 = gram24 * (21 / 24);
-  const gram18 = gram24 * (18 / 24);
+  const gram24Usd = ounce / CONFIG.TROY_OUNCE_TO_GRAMS;
+  const gram21Usd = gram24Usd * (21 / 24);
+  const gram18Usd = gram24Usd * (18 / 24);
+
+  const gram24Egp = gram24Usd * fx;
+  const gram21Egp = gram21Usd * fx;
+  const gram18Egp = gram18Usd * fx;
 
   let trend = 'استقرار نسبي';
   let trendEn = 'STABLE MARKET';
@@ -108,10 +137,12 @@ function calculateGoldMetrics(ounceUsd, changeUsd, changePercent, rawDate, sourc
     available: true,
     source: sourceName,
     sourceUrl,
+    usdToEgpRate: fx.toFixed(2),
+    fxLive,
     ounceUsd: ounce.toFixed(2),
-    gram24Usd: gram24.toFixed(2),
-    gram21Usd: gram21.toFixed(2),
-    gram18Usd: gram18.toFixed(2),
+    gram24Egp: formatEgp(gram24Egp),
+    gram21Egp: formatEgp(gram21Egp),
+    gram18Egp: formatEgp(gram18Egp),
     changeUsd: `${chg >= 0 ? '+' : ''}${chg.toFixed(2)}`,
     changePercent: `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`,
     pctNumber: pct,
@@ -126,6 +157,8 @@ function calculateGoldMetrics(ounceUsd, changeUsd, changePercent, rawDate, sourc
 }
 
 async function fetchGoldData() {
+  const fxInfo = await fetchUsdToEgpRate();
+
   try {
     const res = await fetchWithRetry('https://data-asg.goldprice.org/dbXRates/USD', {
       headers: {
@@ -145,7 +178,9 @@ async function fetchGoldData() {
           item.pcXau,
           data.date,
           'GoldPrice Global Feed',
-          'https://goldprice.org/'
+          'https://goldprice.org/',
+          fxInfo.rate,
+          fxInfo.live
         );
       }
     }
@@ -168,7 +203,9 @@ async function fetchGoldData() {
           altData.chp ?? altData.change_percent ?? 0,
           altData.updatedAt || altData.timestamp,
           'Gold-API Spot',
-          'https://api.gold-api.com/price/XAU'
+          'https://api.gold-api.com/price/XAU',
+          fxInfo.rate,
+          fxInfo.live
         );
       }
     }
@@ -192,7 +229,9 @@ async function fetchGoldData() {
           row?.change_percent ?? 0,
           new Date().toISOString(),
           'Metals.live Spot',
-          'https://metals.live/'
+          'https://metals.live/',
+          fxInfo.rate,
+          fxInfo.live
         );
       }
     }
@@ -204,6 +243,8 @@ async function fetchGoldData() {
     available: false,
     source: null,
     sourceUrl: null,
+    usdToEgpRate: fxInfo.rate.toFixed(2),
+    fxLive: fxInfo.live,
     pctNumber: 0,
     trendEn: 'MARKET ANALYSIS',
     trendColor: '#F59E0B',
@@ -226,7 +267,6 @@ function esc(s) {
     .replace(/"/g, '&quot;');
 }
 
-// تقسيم النص العربي لأسطر حسب عدد الحروف (مع اقتطاع بـ … لو زاد عن الحد)
 function wrapText(text, maxChars, maxLines) {
   const words = String(text).replace(/\s+/g, ' ').trim().split(' ');
   const lines = [];
@@ -277,10 +317,10 @@ function svgShell(gold, inner) {
     `<rect x="40" y="40" width="1200" height="640" rx="28" fill="#0F172A" fill-opacity="0.82" stroke="#F59E0B" stroke-opacity="0.4" stroke-width="2"/>`,
     `<rect x="1174" y="84" width="10" height="40" rx="5" fill="url(#gold)"/>`,
     arText(1156, 113, 28, '#F8FAFC', 'سهم الذهب | أسعار الذهب'),
-    arText(LEFT, 113, 22, '#94A3B8', gold.dateLabel, { anchor: 'start', rtl: false }),
+    arText(LEFT, 113, 22, '#94A3B8', gold.dateLabel, { anchor: 'start' }),
     `<line x1="84" y1="146" x2="1196" y2="146" stroke="#F59E0B" stroke-opacity="0.25" stroke-width="1.5"/>`,
     inner,
-    arText(640, 650, 20, '#FDE047', '@sahm_elzahab', { anchor: 'middle', rtl: false }),
+    arText(640, 650, 20, '#FDE047', '@sahm_elzahab', { anchor: 'middle' }),
     `</svg>`
   ].join('\n');
 }
@@ -300,9 +340,9 @@ function buildCoverSvg(gold, insights) {
 
   if (gold.available) {
     inner += `<rect x="520" y="490" width="640" height="110" rx="20" fill="#1E293B" stroke="${gold.trendColor}" stroke-opacity="0.6" stroke-width="2"/>`;
-    inner += arText(1130, 535, 22, '#94A3B8', 'سعر الأونصة عالمياً');
-    inner += arText(1130, 585, 50, '#FDE047', `$${gold.ounceUsd}`, { rtl: false });
-    inner += arText(560, 548, 28, gold.trendColor, gold.changePercent, { anchor: 'start', rtl: false });
+    inner += arText(1130, 535, 22, '#94A3B8', 'سعر الأونصة عالمياً (دولار)');
+    inner += arText(1130, 585, 50, '#FDE047', `$${gold.ounceUsd}`);
+    inner += arText(560, 548, 28, gold.trendColor, gold.changePercent, { anchor: 'start' });
     inner += arText(560, 585, 22, '#E2E8F0', gold.trend, { anchor: 'start' });
   } else {
     inner += arText(RIGHT, 560, 30, '#94A3B8', insights.outlook ? 'تقرير يومي عن حركة الذهب' : '');
@@ -313,9 +353,9 @@ function buildCoverSvg(gold, insights) {
 function buildPricesSvg(gold) {
   const ounceText = gold.available ? `$${gold.ounceUsd}` : 'سعر الذهب';
   const changeText = gold.available ? `${gold.changeUsd}$ (${gold.changePercent})` : 'تقرير يومي';
-  const g24 = gold.available ? `$${gold.gram24Usd}` : '--';
-  const g21 = gold.available ? `$${gold.gram21Usd}` : '--';
-  const g18 = gold.available ? `$${gold.gram18Usd}` : '--';
+  const g24 = gold.available ? gold.gram24Egp : '--';
+  const g21 = gold.available ? gold.gram21Egp : '--';
+  const g18 = gold.available ? gold.gram18Egp : '--';
 
   let trendAr = 'استقرار نسبي';
   if (gold.available && gold.pctNumber > 0.15) trendAr = 'صعود السوق';
@@ -325,20 +365,20 @@ function buildPricesSvg(gold) {
   inner += arText(1156, 205, 22, '#F59E0B', 'سعر الأونصة عالمياً (دولار)');
   inner += `<text x="1156" y="300" text-anchor="end" font-family="${CARD_FONT}" font-size="92" font-weight="bold" fill="url(#gold)">${esc(ounceText)}</text>`;
   inner += `<rect x="796" y="336" width="360" height="52" rx="12" fill="${gold.trendColor}" fill-opacity="0.16" stroke="${gold.trendColor}" stroke-width="2"/>`;
-  inner += arText(976, 372, 24, gold.trendColor, changeText, { anchor: 'middle', rtl: false });
+  inner += arText(976, 372, 24, gold.trendColor, changeText, { anchor: 'middle' });
   inner += `<rect x="456" y="336" width="316" height="52" rx="12" fill="#1E293B" stroke="#334155" stroke-width="2"/>`;
   inner += arText(614, 372, 23, '#E2E8F0', trendAr, { anchor: 'middle' });
   inner += goldBars(130, 195, 1.5);
 
   const cards = [
-    { x: 804, label: 'عيار 24 / جرام', val: g24 },
-    { x: 444, label: 'عيار 21 / جرام', val: g21 },
-    { x: 84, label: 'عيار 18 / جرام', val: g18 }
+    { x: 804, label: 'عيار 24 / جرام (ج.م)', val: g24 },
+    { x: 444, label: 'عيار 21 / جرام (ج.م)', val: g21 },
+    { x: 84, label: 'عيار 18 / جرام (ج.م)', val: g18 }
   ];
   for (const c of cards) {
     inner += `<rect x="${c.x + 40}" y="455" width="312" height="162" rx="20" fill="#1E293B" stroke="#F59E0B" stroke-opacity="0.3" stroke-width="1.5"/>`;
-    inner += arText(c.x + 40 + 156, 505, 24, '#94A3B8', c.label, { anchor: 'middle', weight: 'normal' });
-    inner += arText(c.x + 40 + 156, 574, 48, '#FDE047', c.val, { anchor: 'middle', rtl: false });
+    inner += arText(c.x + 40 + 156, 505, 22, '#94A3B8', c.label, { anchor: 'middle', weight: 'normal' });
+    inner += arText(c.x + 40 + 156, 574, 42, '#FDE047', c.val, { anchor: 'middle' });
   }
   return svgShell(gold, inner);
 }
@@ -477,6 +517,7 @@ function buildSourcesSection(gold) {
       '',
       '<b>المصادر والتوثيق</b>',
       sourceLine,
+      `• سعر صرف الدولار المعتمد للأعيرة: ${esc(gold.usdToEgpRate)} ج.م`,
       `• الجلسة التداولية: ${esc(gold.session || '')}`,
       `• توقيت بيانات السعر: ${esc(updatedAt)}`
     ].join('\n');
@@ -531,19 +572,22 @@ function buildMarketBrief(gold) {
   return gold.available
     ? [
         `اتجاه السوق: ${gold.trend} (${gold.trendEmoji})`,
-        `سعر الأونصة عالمياً: ${gold.ounceUsd} دولار`,
-        `التغير اليومي: ${gold.changeUsd} دولار (${gold.changePercent})`,
-        `عيار 24: ${gold.gram24Usd} دولار | عيار 21: ${gold.gram21Usd} دولار | عيار 18: ${gold.gram18Usd} دولار`,
+        `سعر الأونصة عالمياً: ${gold.ounceUsd} دولار أمريكي`,
+        `التغير اليومي للأونصة: ${gold.changeUsd} دولار (${gold.changePercent})`,
+        `سعر عيار 24 بالجنيه المصري: ${gold.gram24Egp}`,
+        `سعر عيار 21 بالجنيه المصري: ${gold.gram21Egp}`,
+        `سعر عيار 18 بالجنيه المصري: ${gold.gram18Egp}`,
         `الجلسة التداولية: ${gold.session}`,
         `المصدر السعري: ${gold.source}`
       ].join('\n')
-    : `الجلسة التداولية: ${gold.session}. ركّز على العوامل الكلية المؤثرة في الذهب (الدولار، الفائدة، التضخم، الجغرافيا السياسية، والطلب العربي) دون ادعاء صعود أو هبوط غير مؤكد.`;
+    : `الجلسة التداولية: ${gold.session}. ركّز على العوامل الكلية المؤثرة في الذهب (الدولار، الفائدة، التضخم، الجغرافيا السياسية، والطلب في السوق المصري والعربي) دون ادعاء صعود أو هبوط غير مؤكد.`;
 }
 
 async function generateEditorialArticle(gold) {
   const systemPrompt = [
     'أنت خبير اقتصادي بخبرة تزيد عن 20 عامًا في الاقتصاد الكلي والجزئي والأسواق المالية، وكاتب مقالات محترف تكتب لصحف ومجلات اقتصادية كبرى.',
-    'اكتب مقالاً اقتصادياً تحليلياً معمقاً وشاملاً حول حركة أسعار الذهب وتأثيرها على السوق المحلي والعربي، للنشر في قناة تليجرام (حوالي 900 إلى 1100 كلمة).',
+    'اكتب مقالاً اقتصادياً تحليلياً معمقاً وشاملاً حول حركة أسعار الذهب وتأثيرها على السوق المصري والعربي، للنشر في قناة تليجرام (حوالي 900 إلى 1100 كلمة).',
+    'التزم بالعملات بدقة: اذكر سعر الأونصة بالدولار الأمريكي ($) واذكر أسعار الأعيرة (عيار 24 وعيار 21 وعيار 18) بالجنيه المصري (ج.م).',
     'ابدأ المقال بعنوان جذاب داخل <b></b> في السطر الأول.',
     'استخدم <b> و <i> فقط للتنسيق، واستخدم "•" للقوائم بدون استخدام ** أو ## أو شرطات -.',
     'لا تذكر عبارات مثل "عدم توفر التسعير اللحظي" أو "تعذر سحب البيانات" داخل متن المقال.'
@@ -565,12 +609,12 @@ function defaultInsights(gold) {
       ? `الذهب ${gold.trend === 'استقرار نسبي' ? 'يستقر' : gold.trend === 'صعود' ? 'يصعد' : 'يهبط'} عند ${gold.ounceUsd} دولار للأونصة`
       : 'قراءة في حركة أسعار الذهب اليوم',
     points: [
-      'متابعة حركة الأونصة عالمياً هي المؤشر الأول لسعر الذهب محلياً',
-      'سعر الدولار وقرارات الفائدة من أهم المحركات اليومية للمعدن',
+      'متابعة حركة الأونصة بالدولار عالمياً هي المؤشر الأول للأسعار',
+      'سعر الصرف وقرارات الفائدة من أهم المحركات اليومية للأعيرة',
       'الطلب على الملاذ الآمن يرتفع مع زيادة التوترات الاقتصادية',
-      'الفروق بين الأعيرة تعتمد على نسبة نقاء الذهب في كل عيار'
+      'الفروق بين عيار 24 و21 و18 تعتمد على نسبة نقاء الذهب'
     ],
-    outlook: 'يبقى الذهب أداة تحوط رئيسية، والقرارات الاستثمارية تحتاج متابعة مستمرة لتحركات الدولار والفائدة.'
+    outlook: 'يبقى الذهب أداة تحوط رئيسية، والقرارات الاستثمارية تحتاج متابعة مستمرة لتحركات الأونصة وسعر الصرف.'
   };
 }
 
@@ -616,7 +660,7 @@ async function generateInsights(gold, articleHtml) {
 
 async function sendAlbumToTelegram(pngBuffers, gold) {
   const caption = gold.available
-    ? `<b>تقرير الذهب اليومي ${gold.trendEmoji}</b>\n• الأونصة: <b>${gold.ounceUsd}$</b> (${gold.changePercent})\n• عيار 24: <b>${gold.gram24Usd}$</b> | عيار 21: <b>${gold.gram21Usd}$</b>`
+    ? `<b>تقرير الذهب اليومي ${gold.trendEmoji}</b>\n• الأونصة: <b>$${gold.ounceUsd}</b> (${gold.changePercent})\n• عيار 24: <b>${gold.gram24Egp}</b> | عيار 21: <b>${gold.gram21Egp}</b>`
     : '<b>تقرير الذهب اليومي 🥇</b>';
 
   const formData = new FormData();
