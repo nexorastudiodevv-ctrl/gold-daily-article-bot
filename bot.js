@@ -895,6 +895,10 @@ async function executeGoldPublish({ requesterChatId = null, isManualRequest = fa
     if (requesterChatId) {
       await sendBotReply(requesterChatId, `❌ تعذر الإرسال: ${esc(err.message)}`, true);
     }
+    // في وضع التشغيل مرة واحدة نفشل الـ job ليظهر الخطأ في GitHub Actions
+    if (String(process.env.RUN_ONCE || '').trim().toLowerCase() === 'true') {
+      process.exitCode = 1;
+    }
   } finally {
     isPublishing = false;
   }
@@ -934,4 +938,87 @@ function startDailyScheduler() {
 
 async function handleTelegramUpdate(update) {
   const msg = update?.message;
-  if (!msg || typeof msg.text !== 'string')
+  if (!msg || typeof msg.text !== 'string') return;
+
+  const chatId = msg.chat?.id;
+  const text = msg.text.trim();
+  if (!chatId) return;
+
+  if (text === '/start') {
+    const { formatted } = parseDailyPublishTime(CONFIG.DAILY_PUBLISH_TIME);
+    await sendBotReply(
+      chatId,
+      `مرحباً بك 👋\nالنشر التلقائي مضبوط يومياً الساعة <b>${formatted}</b> (${esc(CONFIG.TIMEZONE)})، واضغط على زر <b>"${START_BUTTON_TEXT}"</b> لإرسال المقال والصور إلى القناة فوراً.`,
+      true
+    );
+    return;
+  }
+
+  if (text === START_BUTTON_TEXT || text === 'ابدأ') {
+    await executeGoldPublish({ requesterChatId: chatId, isManualRequest: true });
+  }
+}
+
+async function startPollingLoop() {
+  let offset = 0;
+  console.log('🤖 البوت يعمل الآن ويستمع لزر "ابدا" والمهام المجدولة...');
+
+  while (true) {
+    try {
+      const url = `${telegramApiUrl('getUpdates')}?offset=${offset}&timeout=${CONFIG.POLL_TIMEOUT_SEC}`;
+      const res = await fetchWithRetry(
+        url,
+        { method: 'GET' },
+        1,
+        (CONFIG.POLL_TIMEOUT_SEC + 10) * 1000
+      );
+
+      if (!res?.ok) {
+        console.warn(`تعذر جلب تحديثات تليجرام: ${res ? await res.text() : 'خطأ اتصال'}`);
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+
+      const data = await res.json();
+      const updates = Array.isArray(data?.result) ? data.result : [];
+      for (const upd of updates) {
+        offset = Number(upd.update_id) + 1;
+        await handleTelegramUpdate(upd);
+      }
+    } catch (err) {
+      console.warn(`خطأ مؤقت في Polling: ${err.message}`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+}
+
+async function main() {
+  validateEnvironment();
+
+  if (String(process.env.RUN_ONCE || '').trim().toLowerCase() === 'true') {
+    await executeGoldPublish({ requesterChatId: null, isManualRequest: false });
+    return;
+  }
+
+  startDailyScheduler();
+  await startPollingLoop();
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('❌ توقف التنفيذ بسبب خطأ:', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  buildCoverSvg,
+  buildPricesSvg,
+  buildPointsSvg,
+  buildOutlookSvg,
+  buildSourcesSection,
+  calculateGoldMetrics,
+  defaultInsights,
+  parseInsights,
+  wrapText
+};
