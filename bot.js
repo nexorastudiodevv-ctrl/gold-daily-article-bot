@@ -6,7 +6,10 @@ const CONFIG = {
   TELEGRAM_CHAT_ID: process.env.TELEGRAM_CHAT_ID,
   SITE_API_URL: process.env.SITE_API_URL,
   SITE_API_SECRET: process.env.SITE_API_SECRET,
+  TIMEZONE: 'Africa/Cairo',
+  DAILY_PUBLISH_TIME: '08:00',
   REQUEST_TIMEOUT_MS: 15000,
+  POLL_TIMEOUT_SEC: 25,
   TROY_OUNCE_TO_GRAMS: 31.1034768,
   DEFAULT_USD_TO_EGP: 50.0,
   PREFERRED_MODELS: [
@@ -21,10 +24,26 @@ const CONFIG = {
 
 // خط الأمير للنصوص العربية في الصورة (مع خطوط احتياطية)
 const CARD_FONT = 'Amiri, Noto Sans Arabic, DejaVu Sans, sans-serif';
+const START_BUTTON_TEXT = 'ابدا';
+
+let isPublishing = false;
+let lastScheduledPublishDateKey = '';
 
 function telegramApiUrl(method) {
   const token = String(CONFIG.TELEGRAM_BOT_TOKEN || '').trim();
   return 'https://api.telegram.org/bot' + token + '/' + method;
+}
+
+function parseDailyPublishTime(rawTime) {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(rawTime || '').trim());
+  if (!match) {
+    throw new Error(`صيغة DAILY_PUBLISH_TIME غير صالحة: "${rawTime}". استخدم صيغة HH:MM مثل "08:00".`);
+  }
+  return {
+    hour: Number(match[1]),
+    minute: Number(match[2]),
+    formatted: `${String(Number(match[1])).padStart(2, '0')}:${match[2]}`
+  };
 }
 
 function validateEnvironment() {
@@ -34,6 +53,32 @@ function validateEnvironment() {
   if (missing.length > 0) {
     throw new Error(`متغيرات البيئة التالية مفقودة: ${missing.join(', ')}`);
   }
+
+  new Intl.DateTimeFormat('en-GB', { timeZone: CONFIG.TIMEZONE }).format(new Date());
+  parseDailyPublishTime(CONFIG.DAILY_PUBLISH_TIME);
+}
+
+function getZonedDateAndTimeParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: CONFIG.TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(date);
+
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+
+  return {
+    dateKey: `${map.year}-${map.month}-${map.day}`,
+    hour: Number(map.hour),
+    minute: Number(map.minute)
+  };
 }
 
 async function fetchWithRetry(url, options = {}, retries = 2, timeoutMs = CONFIG.REQUEST_TIMEOUT_MS) {
@@ -94,7 +139,8 @@ function formatDateLabel(rawDate) {
   return d.toLocaleDateString('en-GB', {
     day: '2-digit',
     month: 'short',
-    year: 'numeric'
+    year: 'numeric',
+    timeZone: CONFIG.TIMEZONE
   }).toUpperCase();
 }
 
@@ -505,7 +551,8 @@ function stripHtmlTags(htmlText) {
 function buildSourcesSection(gold) {
   const updatedAt = new Date(gold?.date || Date.now()).toLocaleString('ar-EG', {
     dateStyle: 'medium',
-    timeStyle: 'short'
+    timeStyle: 'short',
+    timeZone: CONFIG.TIMEZONE
   });
 
   if (gold?.available && gold.source) {
@@ -568,8 +615,8 @@ async function callGroq(messages, { temperature = 0.5, maxTokens = 3200 } = {}) 
   throw lastError || new Error('فشل الاتصال بجميع النماذج المتاحة في Groq');
 }
 
-function buildMarketBrief(gold) {
-  return gold.available
+function buildMarketBrief(gold, isManualRequest = false) {
+  const base = gold.available
     ? [
         `اتجاه السوق: ${gold.trend} (${gold.trendEmoji})`,
         `سعر الأونصة عالمياً: ${gold.ounceUsd} دولار أمريكي`,
@@ -581,9 +628,12 @@ function buildMarketBrief(gold) {
         `المصدر السعري: ${gold.source}`
       ].join('\n')
     : `الجلسة التداولية: ${gold.session}. ركّز على العوامل الكلية المؤثرة في الذهب (الدولار، الفائدة، التضخم، الجغرافيا السياسية، والطلب في السوق المصري والعربي) دون ادعاء صعود أو هبوط غير مؤكد.`;
+
+  if (!isManualRequest) return base;
+  return `${base}\n\nملاحظة: هذا طلب نشر فوري بناءً على ضغط زر "ابدا"، فاجعل العنوان وزاوية التحليل متجددة ومباشرة للقارئ.`;
 }
 
-async function generateEditorialArticle(gold) {
+async function generateEditorialArticle(gold, isManualRequest = false) {
   const systemPrompt = [
     'أنت خبير اقتصادي بخبرة تزيد عن 20 عامًا في الاقتصاد الكلي والجزئي والأسواق المالية، وكاتب مقالات محترف تكتب لصحف ومجلات اقتصادية كبرى.',
     'اكتب مقالاً اقتصادياً تحليلياً معمقاً وشاملاً حول حركة أسعار الذهب وتأثيرها على السوق المصري والعربي، للنشر في قناة تليجرام (حوالي 900 إلى 1100 كلمة).',
@@ -596,9 +646,9 @@ async function generateEditorialArticle(gold) {
   const raw = await callGroq(
     [
       { role: 'system', content: systemPrompt },
-      { role: 'user', content: `اكتب المقال بناءً على هذه المعطيات فقط:\n\n${buildMarketBrief(gold)}` }
+      { role: 'user', content: `اكتب المقال بناءً على هذه المعطيات فقط:\n\n${buildMarketBrief(gold, isManualRequest)}` }
     ],
-    { temperature: 0.5, maxTokens: 3200 }
+    { temperature: isManualRequest ? 0.65 : 0.5, maxTokens: 3200 }
   );
   return sanitizeTelegramHtml(raw);
 }
@@ -745,6 +795,32 @@ async function sendToTelegram(htmlText) {
   }
 }
 
+async function sendBotReply(chatId, text, withStartKeyboard = false) {
+  const payload = {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML'
+  };
+
+  if (withStartKeyboard) {
+    payload.reply_markup = {
+      keyboard: [[{ text: START_BUTTON_TEXT }]],
+      resize_keyboard: true,
+      persistent: true
+    };
+  }
+
+  const res = await fetchWithRetry(telegramApiUrl('sendMessage'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!res?.ok) {
+    console.warn(`تعذر إرسال رد للبوت (${chatId}): ${res ? await res.text() : 'خطأ اتصال'}`);
+  }
+}
+
 // ───────────────────────── إبلاغ موقع سهم الذهب ─────────────────────────
 
 async function reportArticleToSite(gold, insights, articleHtml) {
@@ -783,22 +859,139 @@ async function reportArticleToSite(gold, insights, articleHtml) {
   }
 }
 
-// ───────────────────────── التشغيل ─────────────────────────
+// ───────────────────────── التشغيل والجدولة وزر ابدا ─────────────────────────
+
+async function executeGoldPublish({ requesterChatId = null, isManualRequest = false } = {}) {
+  if (isPublishing) {
+    if (requesterChatId) {
+      await sendBotReply(requesterChatId, '⏳ يتم الآن تجهيز ونشر تقرير سابق، انتظر لحظات...', true);
+    }
+    return;
+  }
+
+  isPublishing = true;
+  try {
+    if (requesterChatId) {
+      await sendBotReply(requesterChatId, '🚀 جاري تجهيز المقال والصور وإرسالها إلى القناة...', true);
+    }
+
+    const gold = await fetchGoldData();
+    const editorialArticle = await generateEditorialArticle(gold, isManualRequest);
+    const article = `${editorialArticle}\n${buildSourcesSection(gold)}`;
+    const insights = await generateInsights(gold, article);
+    const images = await createArticleImages(gold, insights);
+
+    await sendAlbumToTelegram(images, gold);
+    await sendToTelegram(article);
+    console.log('تم نشر الصور والمقال بنجاح!');
+
+    await reportArticleToSite(gold, insights, article);
+
+    if (requesterChatId) {
+      await sendBotReply(requesterChatId, '✅ تم إرسال المقال والصور إلى القناة بنجاح.', true);
+    }
+  } catch (err) {
+    console.error('❌ توقف التنفيذ بسبب خطأ:', err.message);
+    if (requesterChatId) {
+      await sendBotReply(requesterChatId, `❌ تعذر الإرسال: ${esc(err.message)}`, true);
+    }
+  } finally {
+    isPublishing = false;
+  }
+}
+
+async function checkDailySchedule() {
+  const { hour, minute, formatted } = parseDailyPublishTime(CONFIG.DAILY_PUBLISH_TIME);
+  const zoned = getZonedDateAndTimeParts(new Date());
+  const isTargetTime =
+    zoned.hour > hour || (zoned.hour === hour && zoned.minute >= minute);
+
+  if (isTargetTime && lastScheduledPublishDateKey !== zoned.dateKey && !isPublishing) {
+    lastScheduledPublishDateKey = zoned.dateKey;
+    console.log(`⏰ موعد النشر اليومي (${formatted} | ${CONFIG.TIMEZONE}) - جاري النشر ليوم ${zoned.dateKey}...`);
+    await executeGoldPublish({ requesterChatId: null, isManualRequest: false });
+  }
+}
+
+function startDailyScheduler() {
+  const { hour, minute, formatted } = parseDailyPublishTime(CONFIG.DAILY_PUBLISH_TIME);
+  const initial = getZonedDateAndTimeParts(new Date());
+  const alreadyPassedToday =
+    initial.hour > hour || (initial.hour === hour && initial.minute >= minute);
+
+  if (alreadyPassedToday) {
+    lastScheduledPublishDateKey = initial.dateKey;
+  }
+
+  console.log(`🗓️ الجدولة اليومية مفعّلة عند الساعة ${formatted} بتوقيت ${CONFIG.TIMEZONE}`);
+
+  setInterval(() => {
+    checkDailySchedule().catch((err) => {
+      console.error('❌ خطأ في مؤقت النشر اليومي:', err.message);
+    });
+  }, 15000);
+}
+
+async function handleTelegramUpdate(update) {
+  const msg = update?.message;
+  if (!msg || typeof msg.text !== 'string') return;
+
+  const chatId = msg.chat?.id;
+  const text = msg.text.trim();
+  if (!chatId) return;
+
+  if (text === '/start') {
+    const { formatted } = parseDailyPublishTime(CONFIG.DAILY_PUBLISH_TIME);
+    await sendBotReply(
+      chatId,
+      `مرحباً بك 👋\nالنشر التلقائي مضبوط يومياً الساعة <b>${formatted}</b> (${esc(CONFIG.TIMEZONE)})، واضغط على زر <b>"${START_BUTTON_TEXT}"</b> لإرسال المقال والصور إلى القناة فوراً.`,
+      true
+    );
+    return;
+  }
+
+  if (text === START_BUTTON_TEXT || text === 'ابدأ') {
+    await executeGoldPublish({ requesterChatId: chatId, isManualRequest: true });
+  }
+}
+
+async function startPollingLoop() {
+  let offset = 0;
+  console.log('🤖 البوت يعمل الآن ويستمع لزر "ابدا" والمهام المجدولة...');
+
+  while (true) {
+    try {
+      const url = `${telegramApiUrl('getUpdates')}?offset=${offset}&timeout=${CONFIG.POLL_TIMEOUT_SEC}`;
+      const res = await fetchWithRetry(
+        url,
+        { method: 'GET' },
+        1,
+        (CONFIG.POLL_TIMEOUT_SEC + 10) * 1000
+      );
+
+      if (!res?.ok) {
+        console.warn(`تعذر جلب تحديثات تليجرام: ${res ? await res.text() : 'خطأ اتصال'}`);
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+
+      const data = await res.json();
+      const updates = Array.isArray(data?.result) ? data.result : [];
+      for (const upd of updates) {
+        offset = Number(upd.update_id) + 1;
+        await handleTelegramUpdate(upd);
+      }
+    } catch (err) {
+      console.warn(`خطأ مؤقت في Polling: ${err.message}`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+}
 
 async function main() {
   validateEnvironment();
-  const gold = await fetchGoldData();
-
-  const editorialArticle = await generateEditorialArticle(gold);
-  const article = `${editorialArticle}\n${buildSourcesSection(gold)}`;
-  const insights = await generateInsights(gold, article);
-  const images = await createArticleImages(gold, insights);
-
-  await sendAlbumToTelegram(images, gold);
-  await sendToTelegram(article);
-  console.log('تم نشر الصور والمقال بنجاح!');
-
-  await reportArticleToSite(gold, insights, article);
+  startDailyScheduler();
+  await startPollingLoop();
 }
 
 if (require.main === module) {
